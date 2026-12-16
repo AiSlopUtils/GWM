@@ -154,6 +154,32 @@ static void check_click(int x, int y, int b, int wx, int wy) {
     }
 }
 
+static void check_dialpad(void) {
+    XEvent e;
+    /* An off-center anchor distinguishes the dial from the +/- keybinds. */
+    move(500, 350); pause_ms(40);
+    CHECK(system("TEST_TURN=clockwise gwm-dialpad model") == 0);
+    pause_ms(500);
+    check_click(700, 450, 1, 160, 117);
+    check_click(500, 350, 5, 60, 67);
+    CHECK(system("TEST_TURN=counterclockwise gwm-dialpad model") == 0);
+    pause_ms(500);
+    check_click(700, 450, 4, 260, 167);
+    move(500, 350); pause_ms(40);
+    CHECK(system("./gwm --zoom-out") == 0);
+    pause_ms(500);
+    /* Below 100%, a step uses the wheel's factor of 1.15. */
+    check_click(548, 392, 1, 115, 115);
+    /* Turns arriving during the animation must accumulate at the target. */
+    move(500, 350); pause_ms(40);
+    CHECK(system("./gwm --zoom-in && ./gwm --zoom-in") == 0);
+    pause_ms(500);
+    check_click(700, 450, 1, 160, 117);
+    CHECK(focus() == w);
+    CHECK(!XCheckTypedWindowEvent(d, w, KeyPress, &e));
+    CHECK(!XCheckTypedWindowEvent(d, w, ButtonPress, &e));
+}
+
 static void check_zoom(void) {
     mod(XK_equal, 0); pause_ms(500);
     check_click(320, 330, 1, 40, 82);
@@ -334,6 +360,7 @@ int main(int argc, char **argv) {
     if (!strcmp(test, "focus")) check_focus();
     else if (!strcmp(test, "grab")) check_grab();
     else if (!strcmp(test, "zoom")) check_zoom();
+    else if (!strcmp(test, "dialpad")) check_dialpad();
     else if (!strcmp(test, "buttons")) check_buttons();
     else if (!strcmp(test, "wrap")) check_wrap();
     else if (!strcmp(test, "menus")) check_menus();

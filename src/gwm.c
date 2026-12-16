@@ -226,7 +226,7 @@ static int lsel = -1;               /* arrow-key-selected history row, -1: input
 static Atom A_WM_PROTOCOLS, A_WM_DELETE, A_WM_STATE, A_WM_TAKE_FOCUS,
             A_NET_SUPPORTING, A_NET_WM_NAME, A_NET_ACTIVE, A_UTF8,
             A_NET_WM_PID, A_NET_WM_ICON, A_NET_SUPPORTED, A_NET_CLIENT_LIST,
-            A_NET_WM_STATE, A_NET_WM_STATE_FS;
+            A_NET_WM_STATE, A_NET_WM_STATE_FS, A_GWM_ZOOM;
 
 /* task manager (Super+M) */
 #define TM_W 560
@@ -741,6 +741,10 @@ static void set_zoom_at(double nz, double ax, double ay) {
     tvx = wx_ - ax / tzoom;
     tvy = wy_ - ay / tzoom;
     dirty = 1;
+}
+
+static void zoom_step_at(int in, double x, double y) {
+    set_zoom_at(in ? tzoom * 1.15 : tzoom / 1.15, x, y);
 }
 
 static void pan(double dx, double dy) {       /* screen-px amounts */
@@ -2796,8 +2800,10 @@ static void button_press(XButtonEvent *ev) {
     }
     if (tmopen) close_tm();        /* clicking away dismisses it */
     if (shortcut) {
-        if (ev->button == Button4) { set_zoom_at(tzoom * 1.15, ev->x_root, ev->y_root); return; }
-        if (ev->button == Button5) { set_zoom_at(tzoom / 1.15, ev->x_root, ev->y_root); return; }
+        if (ev->button == Button4 || ev->button == Button5) {
+            zoom_step_at(ev->button == Button4, ev->x_root, ev->y_root);
+            return;
+        }
         c = client_at(ev->x_root, ev->y_root);
         if (!c || c->fullscreen) return;
         focus_client(c);
@@ -3130,6 +3136,15 @@ static void handle_event(XEvent *ev) {
     case ClientMessage: {
         XClientMessageEvent *cm = &ev->xclient;
         Client *c;
+        if (cm->message_type == A_GWM_ZOOM && cm->window == tmwin) {
+            Window r, child;
+            int x, y, wx, wy;
+            unsigned mask;
+            if (cm->format == 32 && (cm->data.l[0] == 1 || cm->data.l[0] == -1) &&
+                XQueryPointer(dpy, root, &r, &child, &x, &y, &wx, &wy, &mask))
+                zoom_step_at(cm->data.l[0] == 1, x, y);
+            break;
+        }
         if (cm->message_type == A_TRAY_OPCODE && cm->window == tmwin) {
             if (cm->data.l[1] == 0)   /* SYSTEM_TRAY_REQUEST_DOCK */
                 tray_dock((Window)cm->data.l[2]);
@@ -3206,19 +3221,50 @@ static void handle_event(XEvent *ev) {
     }
 }
 
+/* The per-screen selection goes away with GWM. DialPad commands target
+ * its owner directly, without injecting key or wheel events into apps. */
+static int request_zoom(int direction) {
+    Window owner = XGetSelectionOwner(dpy, A_GWM_ZOOM);
+    XEvent e = {0};
+    if (owner == None) {
+        fprintf(stderr, "gwm: no running GWM with zoom support on this display\n");
+        return 1;
+    }
+    e.xclient.type = ClientMessage;
+    e.xclient.window = owner;
+    e.xclient.message_type = A_GWM_ZOOM;
+    e.xclient.format = 32;
+    e.xclient.data.l[0] = direction;
+    return XSendEvent(dpy, owner, False, NoEventMask, &e) ? 0 : 1;
+}
+
 /* ---- setup ----------------------------------------------------------- */
-int main(void) {
+int main(int argc, char **argv) {
     XSetWindowAttributes swa;
     XRenderPictureAttributes pa;
     XWindowAttributes rwa;
     int cev, cerr, maj, min;
-    int xfd;
+    int xfd, direction = 0;
+    char zoom_name[32];
 
-    load_config();
+    if (argc == 2 && !strcmp(argv[1], "--zoom-in")) direction = 1;
+    else if (argc == 2 && !strcmp(argv[1], "--zoom-out")) direction = -1;
+    else if (argc != 1) {
+        fprintf(stderr, "usage: gwm [--zoom-in | --zoom-out]\n");
+        return 2;
+    }
 
     dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "gwm: cannot open display\n"); return 1; }
     scr = DefaultScreen(dpy);
+    snprintf(zoom_name, sizeof zoom_name, "_GWM_ZOOM_S%d", scr);
+    A_GWM_ZOOM = XInternAtom(dpy, zoom_name, False);
+    if (direction) {
+        int status = request_zoom(direction);
+        XCloseDisplay(dpy);
+        return status;
+    }
+    load_config();
     root = RootWindow(dpy, scr);
     SW = DisplayWidth(dpy, scr);
     SH = DisplayHeight(dpy, scr);
@@ -3382,6 +3428,7 @@ int main(void) {
             XSendEvent(dpy, root, False, StructureNotifyMask, &me);
         }
     }
+    XSetSelectionOwner(dpy, A_GWM_ZOOM, tmwin, CurrentTime);
     /* announce ourselves as the compositor (_NET_WM_CM_Sn): browsers and
      * video players check this to pick compositor-aware render paths */
     {

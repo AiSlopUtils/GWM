@@ -46,10 +46,12 @@ demoapp: tools/demoapp.c
 	$(CC) $(CFLAGS) $(INC) -o $@ $< $(LDFLAGS) -lX11
 
 test: gwm tools
-	CC="$(CC)" CFLAGS="$(CFLAGS) $(INC)" LDFLAGS="$(LDFLAGS) -lX11 $(LIB_XTST)" sh tests/run.sh
+	MAKE="$(MAKE)" CC="$(CC)" CFLAGS="$(CFLAGS) $(INC)" LDFLAGS="$(LDFLAGS) -lX11 $(LIB_XTST)" sh tests/run.sh
 
 install: gwm
-	install -D -m755 gwm $(DESTDIR)$(PREFIX)/bin/gwm
+	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/gwm/layouts"
+	install -m755 gwm tools/gwm-dialpad "$(DESTDIR)$(PREFIX)/bin/"
+	install -m644 tools/dialpad/layouts/gwm_zoom.py "$(DESTDIR)$(PREFIX)/share/gwm/layouts/"
 
 clean:
 	rm -f gwm xdo demoapp

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Run one instance of the ASUS driver in the current X session.
+set -eu
+driver=${ASUS_DIALPAD_DIR:-/usr/share/asus-dialpad-driver}
+if [ "$#" -ne 1 ]; then
+    echo "usage: gwm-dialpad MODEL (e.g. proartp16)" >&2
+    exit 2
+fi
+if [ ! -x "$driver/.env/bin/python3" ] || [ ! -f "$driver/dialpad.py" ]; then
+    echo "gwm-dialpad: install asus-dialpad-driver first (expected in $driver)" >&2
+    exit 1
+fi
+case "$1" in
+    ''|*[!a-zA-Z0-9_]*) echo "gwm-dialpad: use the model name without .py" >&2; exit 2 ;;
+esac
+if [ ! -f "$driver/layouts/$1.py" ]; then
+    echo "gwm-dialpad: unknown model '$1'. Check $driver/layouts/" >&2
+    exit 2
+fi
+
+bindir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+export GWM_BIN="$bindir/gwm" GWM_DIALPAD_MODEL="$1" XDG_SESSION_TYPE=x11
+# The driver imports layouts.<name>. Add our layout alongside its stock models.
+export PYTHONPATH="$bindir/../share/gwm${PYTHONPATH:+:$PYTHONPATH}"
+exec "$driver/.env/bin/python3" "$driver/dialpad.py" gwm_zoom "$driver/"

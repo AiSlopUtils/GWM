@@ -31,7 +31,7 @@ Run the X11 regression suite on a private virtual display. On Debian or
 Ubuntu, install the following additional packages and run the tests.
 
 ```sh
-sudo apt install xvfb xauth x11-utils x11-xserver-utils libxtst-dev
+sudo apt install xvfb xauth x11-utils x11-xserver-utils libxtst-dev python3
 make test
 make -B test HAVE_DAMAGE=0 HAVE_XINERAMA=0
 make -B                         # return to the auto-detected build
@@ -64,6 +64,50 @@ EOF
 
 GTK/GNOME apps need a D-Bus session; display managers provide one. With
 startx, use `exec dbus-launch --exit-with-session gwm` in `~/.xinitrc`.
+
+### ASUS DialPad with startx
+
+Turn **clockwise** to zoom the canvas in and **counterclockwise** to zoom out.
+Each step works like Super+wheel at the pointer. The GWM layout applies in
+every app, including Firefox and VS Code. It keeps the model's center button
+and Shift+turn volume controls. Ordinary mouse and touchpad scrolling still
+work as usual.
+
+1. Run `make && sudo make install` in GWM to install `gwm`, `gwm-dialpad`
+   and the zoom layout. The driver is optional and installed separately.
+2. If needed, install the [ASUS DialPad driver](https://github.com/asus-linux-drivers/asus-dialpad-driver/tree/v2.6.1)
+   for X11. Its v2.6.1 [installer sends hardware information, including
+   the laptop UUID](https://github.com/asus-linux-drivers/asus-dialpad-driver/blob/v2.6.1/install_finished_send_anonymous_report.sh).
+   Run it as your regular user, choose your model, answer **no** to the
+   systemd service, and reboot when prompted.
+
+   ```sh
+   git clone --branch v2.6.1 https://github.com/asus-linux-drivers/asus-dialpad-driver.git
+   cd asus-dialpad-driver
+   XDG_SESSION_TYPE=x11 bash install.sh
+   ```
+
+   Run only one copy of the driver. If you already enabled its user service,
+   switch to launching it from `startx` with
+   `systemctl --user disable --now "asus_dialpad_driver@$USER.service"`.
+3. In `~/.xinitrc`, insert the first line below just before your existing
+   `exec` line. Use your model name without `.py` (`proartp16`,
+   `asusvivobook16x` or `zenbookpro14`).
+
+   ```sh
+   gwm-dialpad proartp16 &
+   exec gwm
+   ```
+
+4. Start a fresh X session. Hold the touchpad's top-right icon for one second
+   with any co-activator key you chose, release it, then turn the dial.
+   The default step is 90°. For finer control, lower `default_treshold`
+   in `/usr/share/asus-dialpad-driver/dialpad_dev`.
+
+For a custom driver location, set `ASUS_DIALPAD_DIR` to its install directory.
+The launcher uses the driver's own Python environment and reads the dial
+geometry from its stock layout. To check zoom independently, run `gwm --zoom-in` or
+`gwm --zoom-out` in a terminal inside GWM. Super+0 resets zoom.
 
 ## Keybindings
 

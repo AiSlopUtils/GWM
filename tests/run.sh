@@ -13,6 +13,14 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 $CC $CFLAGS tests/regression.c -o "$work/check" $LDFLAGS
+# Exercise the installed launcher and its layout with a stand-in for the hardware.
+export ASUS_DIALPAD_DIR="$work/driver"
+cp -R tests/dialpad "$ASUS_DIALPAD_DIR"
+mkdir -p "$ASUS_DIALPAD_DIR/.env/bin"
+ln -s "$(command -v python3)" "$ASUS_DIALPAD_DIR/.env/bin/python3"
+# Use the same binary under test even when the parent make used -B.
+"$MAKE" -o gwm install PREFIX="/test install" DESTDIR="$work" >/dev/null
+export PATH="$work/test install/bin:$PATH"
 export HOME="$work" TMPDIR="$work" XAUTHORITY="$work/Xauthority"
 number=$((100 + $$ % 5000))
 export DISPLAY=:$number
@@ -34,7 +42,13 @@ until xdpyinfo >/dev/null 2>&1; do
     sleep 0.05
 done
 
-for test in focus grab zoom buttons wrap menus workspace snap drag fullscreen panel screenshot; do
+if ./gwm --zoom-in 2>"$work/no-wm.log"; then
+    echo "Zoom command succeeded without a running GWM" >&2
+    exit 1
+fi
+grep -q 'no running GWM' "$work/no-wm.log"
+
+for test in focus grab zoom dialpad buttons wrap menus workspace snap drag fullscreen panel screenshot; do
     kill -0 "$server"
     ./gwm >"$work/wm.log" 2>&1 &
     wm=$!
