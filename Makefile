@@ -4,30 +4,24 @@ CFLAGS  ?= -O2 -Wall -Wextra
 PREFIX  ?= /usr/local
 
 ARCH    := $(shell $(CC) -print-multiarch 2>/dev/null)
+X11_PREFIX ?= $(if $(wildcard /opt/X11/include/X11/Xlib.h),/opt/X11,/usr)
 
 # Use real headers when dev packages exist, else the vendored minimal ones.
-HAVE_XCOMP_H := $(shell test -f /usr/include/X11/extensions/Xcomposite.h && echo 1 || echo 0)
-HAVE_DAMAGE  := $(shell test -f /usr/include/X11/extensions/Xdamage.h && echo 1 || echo 0)
-HAVE_XTEST_H := $(shell test -f /usr/include/X11/extensions/XTest.h && echo 1 || echo 0)
+HAVE_DAMAGE  := $(if $(wildcard $(X11_PREFIX)/include/X11/extensions/Xdamage.h),1,0)
 HAVE_IMLIB2  := $(shell test -f /usr/include/Imlib2.h && echo 1 || echo 0)
-HAVE_XINERAMA := $(shell test -f /usr/include/X11/extensions/Xinerama.h && echo 1 || echo 0)
+HAVE_XINERAMA := $(if $(wildcard $(X11_PREFIX)/include/X11/extensions/Xinerama.h),1,0)
 
-INC :=
-ifeq ($(HAVE_XCOMP_H),0)
-INC += -Ivendor
-endif
-ifeq ($(HAVE_XTEST_H),0)
-INC += -Ivendor
+INC := -idirafter vendor
+ifneq ($(X11_PREFIX),/usr)
+INC += -I$(X11_PREFIX)/include
+LDFLAGS += -L$(X11_PREFIX)/lib
 endif
 
-# Link helper: prefer -lFoo, fall back to the bare .so.N runtime object.
-define findlib
-$(shell if [ -e /usr/lib/$(ARCH)/lib$(1).so ] || [ -e /usr/lib/lib$(1).so ]; then \
-  echo -l$(1); \
-else \
-  ls /usr/lib/$(ARCH)/lib$(1).so.* /lib/$(ARCH)/lib$(1).so.* 2>/dev/null | head -1; \
-fi)
-endef
+# Prefer development libraries and fall back to the versioned Linux runtime.
+LIBDIRS := $(X11_PREFIX)/lib/$(ARCH) $(X11_PREFIX)/lib /lib/$(ARCH) /lib
+devlib = $(wildcard $(foreach dir,$(LIBDIRS),$(dir)/lib$(1).so $(dir)/lib$(1).dylib))
+runtime = $(firstword $(wildcard $(addsuffix /lib$(1).so.*,$(LIBDIRS))))
+findlib = $(if $(call devlib,$(1)),-l$(1),$(or $(call runtime,$(1)),-l$(1)))
 
 LIB_XCOMP  := $(call findlib,Xcomposite)
 LIB_XREND  := $(call findlib,Xrender)
@@ -41,15 +35,18 @@ all: gwm
 gwm: src/gwm.c
 	$(CC) $(CFLAGS) $(INC) -DHAVE_DAMAGE=$(HAVE_DAMAGE) \
 	  -DHAVE_IMLIB2=$(HAVE_IMLIB2) -DHAVE_XINERAMA=$(HAVE_XINERAMA) -o $@ $< \
-	  -lX11 $(LIB_XREND) $(LIB_XCOMP) $(LIB_XDAM) $(LIB_IMLIB) $(LIB_XIN) -lm
+	  $(LDFLAGS) -lX11 $(LIB_XREND) $(LIB_XCOMP) $(LIB_XDAM) $(LIB_IMLIB) $(LIB_XIN) -lm
 
 tools: xdo demoapp
 
 xdo: tools/xdo.c
-	$(CC) $(CFLAGS) $(INC) -o $@ $< -lX11 $(LIB_XTST)
+	$(CC) $(CFLAGS) $(INC) -o $@ $< $(LDFLAGS) -lX11 $(LIB_XTST)
 
 demoapp: tools/demoapp.c
-	$(CC) $(CFLAGS) -o $@ $< -lX11
+	$(CC) $(CFLAGS) $(INC) -o $@ $< $(LDFLAGS) -lX11
+
+test: gwm tools
+	CC="$(CC)" CFLAGS="$(CFLAGS) $(INC)" LDFLAGS="$(LDFLAGS) -lX11 $(LIB_XTST)" sh tests/run.sh
 
 install: gwm
 	install -D -m755 gwm $(DESTDIR)$(PREFIX)/bin/gwm
@@ -57,4 +54,4 @@ install: gwm
 clean:
 	rm -f gwm xdo demoapp
 
-.PHONY: all tools install clean
+.PHONY: all tools test install clean

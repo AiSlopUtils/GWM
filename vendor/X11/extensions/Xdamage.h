@@ -7,6 +7,7 @@
 #include <X11/extensions/Xfixes.h>
 
 #define XDamageNotify             0
+#define X_DamageSubtract          3
 #define XDamageReportRawRectangles 0
 #define XDamageReportDeltaRectangles 1
 #define XDamageReportBoundingBox  2

@@ -25,6 +25,23 @@ Xorg). Without `libxdamage-dev` it builds in poll-repaint mode using the
 vendored headers in `vendor/` — fine for testing, slightly higher idle CPU.
 Optional: `libimlib2-dev` at build time enables wallpaper support.
 
+### Tests and development tools
+
+Run the X11 regression suite on a private virtual display. On Debian or
+Ubuntu, install the following additional packages and run the tests.
+
+```sh
+sudo apt install xvfb xauth x11-utils x11-xserver-utils libxtst-dev
+make test
+make -B test HAVE_DAMAGE=0 HAVE_XINERAMA=0
+make -B                         # return to the auto-detected build
+```
+
+`make tools` builds `demoapp`, a window that prints the coordinates of each
+click, and `xdo`, a small XTest input driver. Both use the current display.
+For example, on a test display with GWM running, try
+`./xdo down Super_L key equal up Super_L wait 500 move 320 330 click 1`.
+
 ## Running
 
 ```sh
@@ -59,10 +76,13 @@ Mod = Super (the Windows key).
 | `Mod+scroll wheel` | zoom at the cursor |
 | `Mod+0` | reset zoom to 100% |
 | `Mod+R` | launcher — type a command, `Tab` completes, `Enter` runs. The last 5 commands you've run appear below the input box; click one to run it again |
-| `Mod+M` | task manager — system graph (CPU purple, RAM red, disk green, network blue) plus open windows with icon, name, RAM and CPU, heaviest RAM users first; double-click a row to jump to that window. System tray icons dock in a row at the bottom |
+| `Mod+M` | Task manager with system graphs, a RAM-sorted window list and system tray. Scroll with the wheel and double-click a row to restore a window and switch to it. |
+| `Mod+1…9` | Switch workspace. Each workspace remembers its pan and zoom. |
+| `Mod+Shift+1…9` | Move the focused window to another workspace, keeping it in view. |
+| `PrintScreen` | Save the monitor under the pointer as a PNG in `$TMPDIR` (default `/tmp`). Captures in the same second get numbered suffixes. |
 | `Mod+Enter` | spawn a terminal |
 | `Mod+Shift+Left/Right` | snap focused window to left / right half |
-| `Mod+Shift+Up` | fullscreen (toggle) |
+| `Mod+Shift+Up` | toggle maximize |
 | `Mod+Shift+Down` | restore snapped window |
 | `Mod+Tab` | cycle focus (flies to the window) |
 | `Mod+F` | maximize the focused window (toggle — same as the green title-bar button) |
@@ -70,15 +90,15 @@ Mod = Super (the Windows key).
 | `Mod+L` | lock the screen (runs the `locker` command from the config; install `i3lock`) |
 | `Mod+Shift+L` | log out (ends the session, back to the login screen) |
 | `Mod+Shift+E` | quit GWM |
-| `Mod+Left-drag` | move window — release at the **left/right/top edge** for half / half / fullscreen, or in a **screen corner** for quarter tiling |
+| `Mod+Left-drag` | Move a window. Release at the left or right edge for half-screen tiling, at the top to maximize, or in a corner for quarter tiling. |
 | `Mod+Right-drag` | resize window |
 
-**Window decorations** (no modifier needed): every window has a title bar with
-a green **fullscreen** button and a red **close** button. Drag the title bar to
-move (edge snapping works there too), drag any window border or corner to
-resize (the cursor changes over the resize zones), click to focus and raise.
-Drag empty canvas to pan. Focus follows the mouse. All of it works at any zoom
-level — zoom never resets unless you press `Mod+0`.
+**Window decorations** work without a modifier. The red button closes a window,
+yellow minimizes it and green toggles maximize. Restore minimized windows
+from `Mod+M`. Click the title bar to focus and raise a window. Drag it to
+move or snap the window, or drag a border or corner to resize. At very small
+zoom levels the buttons disappear and the entire title bar becomes a drag
+area. Drag empty canvas to pan. Focus follows the mouse.
 
 EWMH support includes `_NET_WM_STATE_FULLSCREEN` (browser F11 / video
 fullscreen fills the viewport with no decorations), `_NET_ACTIVE_WINDOW`
@@ -128,12 +148,11 @@ the flat background color is used.
   that's the image-like zoom. Title bars, buttons and borders are drawn
   straight into the backbuffer — clients are never reparented or resized by
   zooming.
-- Input while zoomed uses a **pointer-anchored layout**: X11 can't transform
-  input coordinates, so instead the real (server-side) window layout is the
-  rendered layout scaled up by `1/zoom` about the cursor, re-applied as the
-  pointer moves (~60 Hz). The window point under the cursor always coincides
-  with the rendered point under the cursor — and input only ever happens at
-  the cursor — so clicks, typing and scrolling are exact at any zoom level.
+- Input while zoomed uses a **pointer-anchored layout**. GWM aligns the X11
+  windows with the rendered pixel under the cursor as it moves. Before
+  dispatching a click or wheel event, GWM checks the layout again at the
+  exact press coordinates. Distant windows are parked outside the viewport
+  to avoid wrapping X11's 16-bit positions.
 - Decoration input (title bars, resize bands) is caught by one invisible
   `InputOnly` "frame" window per client, stacked directly beneath it.
 - Pan/zoom changes animate by easing the viewport toward its target each frame.
@@ -146,6 +165,8 @@ the flat background color is used.
 src/gwm.c           the entire WM + compositor
 Makefile            auto-detects dev headers, falls back to vendor/
 vendor/             minimal X11 extension headers for header-less builds
+tools/              XTest input driver and demo window
+tests/              Xvfb regression tests
 ```
 
 Multi-monitor: the canvas pans and zooms as one large viewport spanning all

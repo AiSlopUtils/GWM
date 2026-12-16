@@ -21,7 +21,7 @@
  *   Mod+Tab               cycle focus (pans to the window)
  *   Mod+1..9              switch workspace (each keeps its own pan/zoom)
  *   Mod+Shift+1..9        send focused window to workspace
- *   PrintScreen           screenshot active monitor -> /tmp/<timestamp>.png
+ *   PrintScreen           screenshot active monitor -> TMPDIR or /tmp
  *   Mod+F                 maximize focused window (toggle, = green button)
  *   Mod+Q                 close window
  *   Mod+Shift+E           quit WM
@@ -72,6 +72,8 @@
 #include <math.h>
 #include <dirent.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/stat.h>
@@ -148,7 +150,8 @@ typedef struct Client {
     Picture pict;
     double pict_zoom;           /* zoom the picture transform was set to */
     int lx, ly, lw, lh;         /* last applied real geometry            */
-    int pending_cfg;            /* ConfigureNotifies caused by us        */
+    int frame_margin;           /* last applied input band in X pixels   */
+    unsigned long move_serial;  /* last WM request moving a popup        */
     char title[128];
     char cls[64];               /* WM_CLASS (program name)               */
     pid_t pid;                  /* from _NET_WM_PID, 0 if unknown        */
@@ -160,6 +163,7 @@ typedef struct Client {
     Picture icon;
 #if HAVE_DAMAGE
     Damage damage;
+    int damage_pending;
 #endif
     struct Client *next;        /* list order == stacking, bottom->top   */
 } Client;
@@ -176,6 +180,7 @@ static Client *focused;
 /* viewport: world coords of screen origin + zoom; t* are animation targets */
 static double vx, vy, zoom = 1.0;
 static double tvx, tvy, tzoom = 1.0;
+static double next_frame;
 
 /* workspaces: each is its own canvas with a remembered view (Mod+1..9) */
 #define NWS 9
@@ -230,7 +235,6 @@ static Atom A_WM_PROTOCOLS, A_WM_DELETE, A_WM_STATE, A_WM_TAKE_FOCUS,
 #define TM_GRAPH 128            /* system cpu/ram/disk/net graph height  */
 #define TM_ROWTOP (TM_HDR + TM_GRAPH + 8)
 #define TM_ICON 20
-#define TM_MAXROWS 24
 #define HIST_MAX 120            /* 2 minutes of 1s samples               */
 static Window tmwin;
 static Client *tmclient;
@@ -238,10 +242,11 @@ static GC tmgc;
 static Picture tmpict;
 static int tmopen;
 static double tm_sampled;
-static Client *tm_rows[TM_MAXROWS];
-static int tm_nrows;
+static Client **tm_rows;
+static int tm_capacity, tm_nrows, tm_first, tm_visible, tm_rowtop;
+static int tm_mx, tm_my;        /* monitor holding the panel */
 static Time tm_click_time;
-static int tm_click_row = -1;
+static Window tm_click_win;
 
 /* system-wide cpu/ram/disk/net history for the panel graph */
 static double hist_cpu[HIST_MAX], hist_ram[HIST_MAX];
@@ -275,22 +280,31 @@ static int drag_mode;           /* 0 none, 1 move, 2 resize, 3 pan */
 static Client *drag_c;
 static int drag_sx, drag_sy;    /* pointer at drag start (screen) */
 static int drag_edges;          /* EDGE_* bitmask for resize drags */
+static unsigned drag_button;
+static int drag_moved;
 static int ptr_grabbed;         /* we hold an active pointer grab  */
 static double drag_wx, drag_wy, drag_ww, drag_wh, drag_vx, drag_vy;
 
 #if HAVE_DAMAGE
-static int damage_ev;
+static int damage_ev, damage_error;
 #endif
 
 /* ------------------------------------------------------------------ */
 static int xerror(Display *d, XErrorEvent *e) {
     (void)d;
+#if HAVE_DAMAGE
+    /* Even a live drawable can disappear between draining events and
+     * acknowledging its damage. Subtract is our only Damage operation
+     * on a pre-existing ID. */
+    if (damage_error && e->error_code == damage_error &&
+        e->minor_code == X_DamageSubtract) return 0;
+#endif
     if (e->error_code == BadWindow || e->error_code == BadDrawable ||
         e->error_code == BadMatch || e->error_code == BadPixmap ||
         e->error_code == BadAccess)
         return 0; /* windows vanish at any time; ignore */
-    fprintf(stderr, "gwm: X error code=%d req=%d\n",
-            e->error_code, e->request_code);
+    fprintf(stderr, "gwm: X error code=%d req=%d minor=%d resource=%lx\n",
+            e->error_code, e->request_code, e->minor_code, e->resourceid);
     return 0;
 }
 static int wm_running_err;
@@ -311,8 +325,9 @@ static void spawn(const char *cmd) {
 }
 
 static double now_s(void) {
-    struct timeval tv; gettimeofday(&tv, NULL);
-    return tv.tv_sec + tv.tv_usec / 1e6;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
 /* ---- config: ~/.config/gwm/config.yml --------------------------- */
@@ -525,10 +540,13 @@ static void restack_frame(Client *c) {
     XConfigureWindow(dpy, c->frame, CWSibling | CWStackMode, &wc);
 }
 
-/* is this a normal, visible, user-facing window on the current workspace? */
+/* A listed window may be minimized or belong to another workspace. */
+static int listed(Client *c) {
+    return c->mapped && !c->is_or && !c->screenspace;
+}
+
 static int eligible(Client *c) {
-    return c->mapped && !c->is_or && !c->screenspace && !c->minimized &&
-           c->ws == cur_ws;
+    return listed(c) && !c->minimized && c->ws == cur_ws;
 }
 
 /* send an ICCCM WM_PROTOCOLS message if the client supports it */
@@ -555,13 +573,25 @@ static int send_proto(Client *c, Atom proto) {
 
 /* EWMH _NET_CLIENT_LIST for taskbars / wmctrl / scripts */
 static void update_client_list(void) {
-    Window arr[512];
+    Window *arr;
     int n = 0;
     Client *c;
-    for (c = clients; c && n < 512; c = c->next)
-        if (!c->is_or && !c->screenspace) arr[n++] = c->win;
+    for (c = clients; c; c = c->next)
+        if (listed(c)) n++;
+    arr = n ? malloc((size_t)n * sizeof *arr) : NULL;
+    if (n && !arr) return;
+    n = 0;
+    for (c = clients; c; c = c->next)
+        if (listed(c)) arr[n++] = c->win;
     XChangeProperty(dpy, root, A_NET_CLIENT_LIST, XA_WINDOW, 32,
                     PropModeReplace, (unsigned char *)arr, n);
+    free(arr);
+}
+
+static void set_wm_state(Client *c) {
+    long state[2] = { c->minimized ? IconicState : NormalState, None };
+    XChangeProperty(dpy, c->win, A_WM_STATE, A_WM_STATE, 32, PropModeReplace,
+                    (unsigned char *)state, 2);
 }
 
 static void free_pict(Client *c) {
@@ -602,17 +632,25 @@ static void raise_client(Client *c) {
 }
 
 static void focus_client(Client *c) {
-    if (c && (c->is_or || c->screenspace)) return;
+    Window active;
+    if (c && !eligible(c)) return;
     focused = c;
     if (c) {
         XSetInputFocus(dpy, c->win, RevertToPointerRoot, CurrentTime);
         send_proto(c, A_WM_TAKE_FOCUS);
-        XChangeProperty(dpy, root, A_NET_ACTIVE, XA_WINDOW, 32,
-                        PropModeReplace, (unsigned char *)&c->win, 1);
     } else {
         XSetInputFocus(dpy, root, RevertToPointerRoot, CurrentTime);
     }
+    active = c ? c->win : None;
+    XChangeProperty(dpy, root, A_NET_ACTIVE, XA_WINDOW, 32,
+                    PropModeReplace, (unsigned char *)&active, 1);
     dirty = 1;
+}
+
+static void focus_top(void) {
+    Client *c, *top = NULL;
+    for (c = clients; c; c = c->next) if (eligible(c)) top = c;
+    focus_client(top);
 }
 
 /* Real (server-side) geometry. Sizes are always the world size, so window
@@ -622,34 +660,54 @@ static void focus_client(Client *c) {
  * real window point under the cursor coincide exactly with the rendered
  * point under the cursor. Input happens at the cursor, so the mapping is
  * always correct there; everything else may sit (far) offscreen. */
-static double anchor_x(void) { return pcx * (1.0 - 1.0 / tzoom); }
-static double anchor_y(void) { return pcy * (1.0 - 1.0 / tzoom); }
+static double anchor_x(void) { return pcx * (1.0 - 1.0 / zoom); }
+static double anchor_y(void) { return pcy * (1.0 - 1.0 / zoom); }
+
+/* Match the rounded destination origin used in paint(). XRender samples
+ * at pixel centers. Rounding the window offset instead would send the
+ * last pixels of each 3x/4x block to the next source pixel. */
+static double anchored_origin(double screen_origin, double pointer) {
+    return pointer - floor((pointer - round(screen_origin) + 0.5) / zoom);
+}
 
 static void apply_geometry(Client *c) {
-    int px, py, pw, ph;
-    if (c->screenspace) return;
-    px = (int)lround(c->x - tvx + anchor_x());
-    py = (int)lround(c->y - tvy + anchor_y());
-    if (c->ws != cur_ws || c->minimized) { px = SW + 64; py = SH + 64; }
-    pw = (int)fmax(1.0, lround(c->w));
-    ph = (int)fmax(1.0, lround(c->h));
-    if (px == c->lx && py == c->ly && pw == c->lw && ph == c->lh) return;
+    int px, py, pw, ph, margin;
+    double x, y;
+    if (c->screenspace || (c->is_or && !c->mapped)) return;
+    margin = c->frame ? (int)lround((BORDER + BANDW) / zoom) : 0;
+    x = anchored_origin(w2sx(c->x), pcx);
+    y = anchored_origin(w2sy(c->y), pcy);
+    /* X11 positions are signed 16-bit, including the invisible input
+     * frame. Never let a faraway window wrap back into the viewport. */
+    if (c->ws != cur_ws || c->minimized ||
+        x < INT16_MIN + margin || y < INT16_MIN + margin + TBAR ||
+        x > INT16_MAX || y > INT16_MAX) {
+        px = (int)fmin(SW + 128, INT16_MAX);
+        py = (int)fmin(SH + 128, INT16_MAX);
+    } else {
+        px = (int)x;
+        py = (int)y;
+    }
+    pw = (int)fmin(UINT16_MAX, fmax(1.0, lround(c->w)));
+    ph = (int)fmin(UINT16_MAX, fmax(1.0, lround(c->h)));
+    if (px == c->lx && py == c->ly && pw == c->lw && ph == c->lh &&
+        margin == c->frame_margin) return;
     if (pw != c->lw || ph != c->lh) free_pict(c);
     c->lx = px; c->ly = py; c->lw = pw; c->lh = ph;
-    if (c->is_or) c->pending_cfg++;   /* see ConfigureNotify: menu moves */
+    if (c->is_or) c->move_serial = NextRequest(dpy);
     XMoveResizeWindow(dpy, c->win, px, py, (unsigned)pw, (unsigned)ph);
     if (c->frame) {
-        /* decoration zones in real space are the rendered zones / zoom */
-        int tb = (int)lround(TBAR);
-        int m = (int)lround((BORDER + BANDW) / tzoom);
-        XMoveResizeWindow(dpy, c->frame, px - m, py - tb - m,
-                          (unsigned)(pw + 2 * m),
-                          (unsigned)(ph + tb + 2 * m));
+        c->frame_margin = margin;
+        XMoveResizeWindow(dpy, c->frame, px - margin, py - TBAR - margin,
+                          (unsigned)fmin(UINT16_MAX, pw + 2 * margin),
+                          (unsigned)fmin(UINT16_MAX, ph + TBAR + 2 * margin));
     }
 }
 
+static void update_button_grabs(void);
 static void apply_all_geometry(void) {
     Client *c;
+    update_button_grabs();
     for (c = clients; c; c = c->next) apply_geometry(c);
 }
 
@@ -700,10 +758,11 @@ static void fly_to(Client *c) {
 }
 
 static int step_animation(void) {
-    double f = 0.35, eps = 0.5;
+    double f = 0.35, eps = 0.5, now;
     int moving = fabs(vx - tvx) * zoom > eps || fabs(vy - tvy) * zoom > eps ||
                  fabs(zoom - tzoom) > 0.002;
     if (!moving) {
+        next_frame = 0;
         if (vx != tvx || vy != tvy || zoom != tzoom) {
             vx = tvx; vy = tvy; zoom = tzoom;
             apply_all_geometry();
@@ -711,6 +770,11 @@ static int step_animation(void) {
         }
         return 0;
     }
+    /* Moving X windows with each rendered frame generates ConfigureNotify
+     * traffic. Those wakeups must not accelerate the animation. */
+    now = now_s();
+    if (now < next_frame) return 1;
+    next_frame = now + 0.016;
     vx += (tvx - vx) * f;
     vy += (tvy - vy) * f;
     zoom += (tzoom - zoom) * f;
@@ -722,33 +786,57 @@ static int step_animation(void) {
 /* ---- snapping -------------------------------------------------------- */
 static void set_fullscreen(Client *c, int on);
 
+typedef struct { double x, y, z; } View;
+
+static View workspace_view(int ws) {
+    if (ws == cur_ws) return (View){ tvx, tvy, tzoom };
+    return (View){ ws_vx[ws], ws_vy[ws], ws_zoom[ws] };
+}
+
+/* Reapply a layout without toggling it or overwriting restore geometry.
+ * Inactive workspaces have their own viewport and scale. */
+static void fit_monitor(Client *c, Mon *m) {
+    View v = workspace_view(c->ws);
+    Snap mode = c->snapped;
+    double w = m->w / v.z, h = m->h / v.z;
+    c->x = v.x + m->x / v.z;
+    c->y = v.y + m->y / v.z;
+    if (!c->fullscreen) {
+        if (mode != SNAP_FULL) w /= 2;
+        if (mode == SNAP_TL || mode == SNAP_TR ||
+            mode == SNAP_BL || mode == SNAP_BR) h /= 2;
+        if (mode == SNAP_R || mode == SNAP_TR || mode == SNAP_BR) c->x += w;
+        if (mode == SNAP_BL || mode == SNAP_BR) c->y += h;
+        c->y += TBAR;
+        h -= TBAR;
+    }
+    c->w = fmax(1, w);
+    c->h = fmax(1, h);
+}
+
+static void refit_client(Client *c) {
+    View v = workspace_view(c->ws);
+    Mon *m = monitor_at((c->x + c->w / 2 - v.x) * v.z,
+                        (c->y + c->h / 2 - v.y) * v.z);
+    fit_monitor(c, m);
+}
+
 static void snap_client(Client *c, Snap mode) {
-    double vw, vh, mx, my;
     Mon *m;
-    if (!c || c->is_or || c->screenspace) return;
-    m = monitor_of(c);          /* snap on the window's own monitor */
-    vw = m->w / tzoom; vh = m->h / tzoom;
-    mx = tvx + m->x / tzoom; my = tvy + m->y / tzoom;
+    if (!c || !eligible(c)) return;
+    m = monitor_of(c);
     if (c->fullscreen) set_fullscreen(c, 0);
     if (mode == SNAP_FULL && c->snapped == SNAP_FULL) mode = SNAP_NONE;
     if (mode == SNAP_NONE) {
-        if (c->snapped) {
-            c->x = c->sx; c->y = c->sy; c->w = c->sw; c->h = c->sh;
-            c->snapped = SNAP_NONE;
-        }
+        if (!c->snapped) return;
+        c->x = c->sx; c->y = c->sy; c->w = c->sw; c->h = c->sh;
+        c->snapped = SNAP_NONE;
     } else {
-        if (!c->snapped) { c->sx = c->x; c->sy = c->y; c->sw = c->w; c->sh = c->h; }
-        switch (mode) {   /* leave room for the title bar */
-        case SNAP_L:    c->x = mx;          c->y = my + TBAR; c->w = vw / 2; c->h = vh - TBAR; break;
-        case SNAP_R:    c->x = mx + vw / 2; c->y = my + TBAR; c->w = vw / 2; c->h = vh - TBAR; break;
-        case SNAP_FULL: c->x = mx;          c->y = my + TBAR; c->w = vw;     c->h = vh - TBAR; break;
-        case SNAP_TL:   c->x = mx;          c->y = my + TBAR;          c->w = vw / 2; c->h = vh / 2 - TBAR; break;
-        case SNAP_TR:   c->x = mx + vw / 2; c->y = my + TBAR;          c->w = vw / 2; c->h = vh / 2 - TBAR; break;
-        case SNAP_BL:   c->x = mx;          c->y = my + vh / 2 + TBAR; c->w = vw / 2; c->h = vh / 2 - TBAR; break;
-        case SNAP_BR:   c->x = mx + vw / 2; c->y = my + vh / 2 + TBAR; c->w = vw / 2; c->h = vh / 2 - TBAR; break;
-        default: break;
+        if (!c->snapped) {
+            c->sx = c->x; c->sy = c->y; c->sw = c->w; c->sh = c->h;
         }
         c->snapped = mode;
+        fit_monitor(c, m);
     }
     apply_geometry(c);
     dirty = 1;
@@ -757,31 +845,55 @@ static void snap_client(Client *c, Snap mode) {
 /* ---- window management ---------------------------------------------- */
 static void send_configure(Client *c);
 
-/* EWMH fullscreen: fill the viewport exactly, no decorations (what
- * browsers and video players request via _NET_WM_STATE_FULLSCREEN) */
+/* _NET_WM_STATE is a set. Preserve every atom we do not own. */
+static int fullscreen_property(Window w, int change) {
+    Atom type;
+    int format, found = 0;
+    unsigned long n, after, i, kept = 0;
+    unsigned char *data = NULL;
+    Atom *atoms;
+    if (XGetWindowProperty(dpy, w, A_NET_WM_STATE, 0, 0x1fffffffL,
+                           False, XA_ATOM, &type, &format, &n, &after,
+                           &data) != Success) return 0;
+    atoms = (Atom *)data;
+    if (type == XA_ATOM && format == 32) {
+        for (i = 0; i < n; i++) {
+            if (atoms[i] == A_NET_WM_STATE_FS) found = 1;
+            else atoms[kept++] = atoms[i];
+        }
+    }
+    if (change > 0 && !found) {
+        XChangeProperty(dpy, w, A_NET_WM_STATE, XA_ATOM, 32,
+                        type == XA_ATOM && format == 32 ? PropModeAppend : PropModeReplace,
+                        (unsigned char *)&A_NET_WM_STATE_FS, 1);
+    } else if (change < 0 && found) {
+        if (kept)
+            XChangeProperty(dpy, w, A_NET_WM_STATE, XA_ATOM, 32,
+                            PropModeReplace, data, (int)kept);
+        else XDeleteProperty(dpy, w, A_NET_WM_STATE);
+    }
+    if (data) XFree(data);
+    return found;
+}
+
 static void set_fullscreen(Client *c, int on) {
     if (!c || c->is_or || c->screenspace || c->fullscreen == !!on) return;
     if (on) {
-        Mon *m = monitor_of(c);     /* fullscreen on the window's monitor */
         c->fsx = c->x; c->fsy = c->y; c->fsw = c->w; c->fsh = c->h;
-        c->x = tvx + m->x / tzoom; c->y = tvy + m->y / tzoom;
-        c->w = m->w / tzoom; c->h = m->h / tzoom;
         c->fullscreen = 1;
+        refit_client(c);
         if (c->frame) XUnmapWindow(dpy, c->frame);
-        XChangeProperty(dpy, c->win, A_NET_WM_STATE, XA_ATOM, 32,
-                        PropModeReplace, (unsigned char *)&A_NET_WM_STATE_FS,
-                        1);
-        raise_client(c);
+        if (eligible(c)) raise_client(c);
     } else {
         c->x = c->fsx; c->y = c->fsy; c->w = c->fsw; c->h = c->fsh;
         c->fullscreen = 0;
-        if (c->frame && c->mapped) {
+        if (c->snapped) refit_client(c);
+        if (c->frame && eligible(c)) {
             XMapWindow(dpy, c->frame);
             restack_frame(c);
         }
-        XDeleteProperty(dpy, c->win, A_NET_WM_STATE);
     }
-    c->lx = -99999;
+    fullscreen_property(c->win, on ? 1 : -1);
     apply_geometry(c);
     send_configure(c);
     dirty = 1;
@@ -813,19 +925,13 @@ static void manage(Window w, XWindowAttributes *wa) {
     int want_fs = 0;
     if (find_client(w) || w == lwin || w == tmwin || w == notwin || w == backpm) return;
     c = calloc(1, sizeof(Client));
+    if (!c) return;
     c->win = w;
     c->is_or = wa->override_redirect;
     c->ws = cur_ws;
     c->lx = c->ly = c->lw = c->lh = -1;
-    if (c->is_or) {
-        /* pin where it appeared: invert the pointer-anchored layout
-         * (real -> world), using the settled target viewport */
-        c->x = wa->x - anchor_x() + tvx;
-        c->y = wa->y - anchor_y() + tvy;
-        c->w = wa->width;   c->h = wa->height;
-    } else {
+    if (!c->is_or) {
         double vw = SW / tzoom, vh = SH / tzoom;
-        long st = NormalState;
         /* app pixels == world units; content is never rescaled by zoom */
         c->w = wa->width  > 1 ? wa->width  : 640;
         c->h = wa->height > 1 ? wa->height : 480;
@@ -854,7 +960,7 @@ static void manage(Window w, XWindowAttributes *wa) {
             if (XGetWindowProperty(dpy, w, A_NET_WM_PID, 0, 1, False,
                                    XA_CARDINAL, &rt, &fmt2, &n2, &after2,
                                    &d) == Success && d) {
-                if (n2) c->pid = (pid_t)*(unsigned long *)d;
+                if (n2 && fmt2 == 32) c->pid = (pid_t)*(unsigned long *)d;
                 XFree(d);
             }
             if (XGetClassHint(dpy, w, &ch)) {
@@ -865,19 +971,7 @@ static void manage(Window w, XWindowAttributes *wa) {
                 if (ch.res_name) XFree(ch.res_name);
             }
         }
-        {
-            /* apps that set fullscreen before mapping (mpv --fs, games) */
-            Atom rt; int fmt2; unsigned long n2, after2, k;
-            unsigned char *d = NULL;
-            if (XGetWindowProperty(dpy, w, A_NET_WM_STATE, 0, 8, False,
-                                   XA_ATOM, &rt, &fmt2, &n2, &after2,
-                                   &d) == Success && d) {
-                Atom *as = (Atom *)d;
-                for (k = 0; k < n2; k++)
-                    if (as[k] == A_NET_WM_STATE_FS) want_fs = 1;
-                XFree(d);
-            }
-        }
+        want_fs = fullscreen_property(w, 0);
         {
             XSetWindowAttributes fa;
             fa.override_redirect = True;
@@ -891,8 +985,6 @@ static void manage(Window w, XWindowAttributes *wa) {
                              PropertyChangeMask);
         XGrabButton(dpy, Button1, AnyModifier, w, False, ButtonPressMask,
                     GrabModeSync, GrabModeAsync, None, None);
-        XChangeProperty(dpy, w, A_WM_STATE, A_WM_STATE, 32, PropModeReplace,
-                        (unsigned char *)&st, 2);
         apply_geometry(c);
         send_configure(c);
     }
@@ -900,10 +992,7 @@ static void manage(Window w, XWindowAttributes *wa) {
     c->damage = XDamageCreate(dpy, w, XDamageReportNonEmpty);
 #endif
     attach_top(c);
-    if (!c->is_or) {
-        update_client_list();
-        if (want_fs) set_fullscreen(c, 1);
-    }
+    if (want_fs) set_fullscreen(c, 1);
     dirty = 1;
 }
 
@@ -914,21 +1003,17 @@ static void unmanage(Client *c) {
     free_pict(c);
     free_icon(c);
     if (c->frame) { XDestroyWindow(dpy, c->frame); c->frame = 0; }
-#if HAVE_DAMAGE
-    if (c->damage) { XDamageDestroy(dpy, c->damage); c->damage = 0; }
-#endif
+    /* Called on DestroyNotify. The server destroyed the window's
+     * Damage object along with its drawable. */
     detach(c);
     if (lclient == c) lclient = NULL;
     if (hover_c == c) { hover_c = NULL; hover_hit = HIT_NONE; }
-    if (drag_c == c) { drag_c = NULL; drag_mode = 0; }
-    if (focused == c) {
-        /* fall back to the topmost remaining window */
-        Client *i, *t = NULL;
-        focused = NULL;
-        for (i = clients; i; i = i->next) if (eligible(i)) t = i;
-        if (t) focus_client(t);
+    if (drag_c == c) {
+        if (ptr_grabbed) XUngrabPointer(dpy, CurrentTime);
+        ptr_grabbed = 0; drag_c = NULL; drag_mode = 0;
     }
-    update_client_list();
+    if (focused == c) focus_top();
+    if (listed(c)) update_client_list();
     free(c);
     if (tmopen) draw_tm();
     dirty = 1;
@@ -975,6 +1060,10 @@ static Client *client_at(double sx_, double sy_) {
 
 /* traffic-light geometry, shared by hit-testing and drawing.
  * macOS proportions: tight dots on the left of the title bar. */
+static int buttons_visible(int width, int tb) {
+    return tb >= 8 && width > 3 * tb;
+}
+
 static int btn_d(int tb) {
     int d = (int)(tb * 0.46);
     return d < 6 ? 6 : d;
@@ -998,7 +1087,7 @@ static Hit decor_zone(Client *c, int sx_, int sy_, int *edges) {
     /* title bar; buttons on the left like macOS:
      * [close][minimize][fullscreen] */
     if (sx_ >= rx - BORDER && sx_ < rx + rw + BORDER && sy_ >= by && sy_ < ry) {
-        if (rw > 3 * tb) {
+        if (buttons_visible(rw, tb)) {
             int d = btn_d(tb), pad = (int)(d * 0.3), i;
             for (i = 0; i < 3; i++) {
                 int bx = btn_x(rx, tb, i);
@@ -1399,7 +1488,7 @@ static void paint(void) {
             /* macOS traffic lights: [close][minimize][fullscreen].
              * Hovering the cluster colors all three and shows the
              * glyphs; the dot under the pointer lightens slightly. */
-            if (tb >= 8 && rw > 3 * tb) {
+            if (buttons_visible(rw, tb)) {
                 int d = btn_d(tb);
                 int cy = by + (tb - d) / 2;
                 int hov = (c == hover_c && hover_hit >= HIT_CLOSE &&
@@ -1745,12 +1834,6 @@ static void ensure_icon(Client *c) {
     XFree(d);
 }
 
-static int tm_is_listed(Client *c) {
-    /* every normal window: any workspace, minimized or not, so the task
-     * manager doubles as the place to find hidden windows */
-    return c->mapped && !c->is_or && !c->screenspace;
-}
-
 /* total cpu%% (/proc/stat) and ram%% (/proc/meminfo), once per second */
 /* battery: /sys/class/power_supply/<name>/{capacity,status}. The name
  * comes from the config ("battery:"), or the first type==Battery entry. */
@@ -1925,7 +2008,7 @@ static void tm_sample(void) {
         char path[64], buf[512], *p;
         FILE *f;
         unsigned long ut = 0, st = 0;
-        if (!tm_is_listed(c) || c->pid <= 0) continue;
+        if (!listed(c) || c->pid <= 0) continue;
         snprintf(path, sizeof path, "/proc/%d/stat", (int)c->pid);
         f = fopen(path, "r");
         if (f) {
@@ -1959,10 +2042,23 @@ static void tm_sample(void) {
 
 static void draw_tm(void) {
     Client *c;
-    int n = 0, i, h, y, traytop;
+    int n = 0, i, h, y, traytop, rows;
+    Mon *m = monitor_at(tm_mx, tm_my);
+    int width = m->w < TM_W ? m->w : TM_W;
+    int stats = width >= 460;
+    int extra = 6 + TRAY_ROW + 8;
     char buf[160];
-    for (c = clients; c && n < TM_MAXROWS; c = c->next)
-        if (tm_is_listed(c)) tm_rows[n++] = c;
+    for (c = clients; c; c = c->next) {
+        if (!listed(c)) continue;
+        if (n == tm_capacity) {
+            int capacity = tm_capacity ? tm_capacity * 2 : 32;
+            Client **list = realloc(tm_rows, (size_t)capacity * sizeof *list);
+            if (!list) break;
+            tm_rows = list;
+            tm_capacity = capacity;
+        }
+        tm_rows[n++] = c;
+    }
     {
         /* heaviest RAM users first (stable: no jitter between redraws) */
         int a, b;
@@ -1974,29 +2070,50 @@ static void draw_tm(void) {
         }
     }
     tm_nrows = n;
-    traytop = TM_ROWTOP + (n ? n * TM_ROWH : TM_ROWH) + 6;
-    h = traytop + TRAY_ROW + 8;
-    XMoveResizeWindow(dpy, tmwin, (SW - TM_W) / 2, (SH - h) / 2,
-                      TM_W, (unsigned)h);
-    if (tmclient) {
-        if (tmclient->lh != h) free_pict(tmclient);
-        tmclient->lx = (SW - TM_W) / 2; tmclient->ly = (SH - h) / 2;
-        tmclient->lw = TM_W; tmclient->lh = h;
+    tm_rowtop = TM_ROWTOP;
+    if (!stats || m->h < tm_rowtop + TM_ROWH + extra) tm_rowtop = TM_HDR;
+    if (m->h < tm_rowtop + TM_ROWH + extra) extra = 0;
+    if (m->h < tm_rowtop + TM_ROWH) tm_rowtop = 0;
+    rows = (m->h - tm_rowtop - extra) / TM_ROWH;
+    if (rows < 1) rows = 1;
+    tm_visible = n > rows ? rows : n;
+    if (tm_first > n - tm_visible) tm_first = n - tm_visible;
+    if (tm_first < 0) tm_first = 0;
+    traytop = tm_rowtop + (tm_visible ? tm_visible : 1) * TM_ROWH + 6;
+    h = tm_rowtop + (tm_visible ? tm_visible : 1) * TM_ROWH + extra;
+    if (h > m->h) h = m->h;
+    {
+        int x = m->x + (m->w - width) / 2;
+        int top = m->y + (m->h - h) / 2;
+        XMoveResizeWindow(dpy, tmwin, x, top, (unsigned)width, (unsigned)h);
+        if (tmclient) {
+            if (tmclient->lh != h || tmclient->lw != width) free_pict(tmclient);
+            tmclient->lx = x; tmclient->ly = top;
+            tmclient->lw = width; tmclient->lh = h;
+        }
     }
     /* panel: black, white outline, like the window theme */
     XSetForeground(dpy, tmgc, 0x000000);
-    XFillRectangle(dpy, tmwin, tmgc, 0, 0, TM_W, (unsigned)h);
+    XFillRectangle(dpy, tmwin, tmgc, 0, 0, width, (unsigned)h);
     XSetForeground(dpy, tmgc, 0xffffff);
-    XDrawRectangle(dpy, tmwin, tmgc, 0, 0, TM_W - 1, (unsigned)(h - 1));
-    XDrawString(dpy, tmwin, tmgc, 14, 24, "Open Windows", 12);
-    XSetForeground(dpy, tmgc, 0x8e8e8e);
-    XDrawString(dpy, tmwin, tmgc, TM_W - 170, 24, "RAM", 3);
-    XDrawString(dpy, tmwin, tmgc, TM_W - 70, 24, "CPU", 3);
-    XSetForeground(dpy, tmgc, 0x333333);
-    XDrawLine(dpy, tmwin, tmgc, 8, TM_HDR - 6, TM_W - 8, TM_HDR - 6);
-    /* system graph: blue = total cpu, red = ram, 1 sample/second */
-    {
-        int gx = 12, gy = TM_HDR, gw = TM_W - 24, gh = TM_GRAPH - 12;
+    XDrawRectangle(dpy, tmwin, tmgc, 0, 0, width - 1, (unsigned)(h - 1));
+    if (tm_rowtop) {
+        if (tm_visible < n && width >= 270)
+            snprintf(buf, sizeof buf, "Windows %d-%d of %d  (scroll)", tm_first + 1,
+                     tm_first + tm_visible, n);
+        else snprintf(buf, sizeof buf, "Open Windows");
+        XDrawString(dpy, tmwin, tmgc, 14, 24, buf, (int)strlen(buf));
+        if (stats) {
+            XSetForeground(dpy, tmgc, 0x8e8e8e);
+            XDrawString(dpy, tmwin, tmgc, width - 170, 24, "RAM", 3);
+            XDrawString(dpy, tmwin, tmgc, width - 70, 24, "CPU", 3);
+        }
+        XSetForeground(dpy, tmgc, 0x333333);
+        XDrawLine(dpy, tmwin, tmgc, 8, TM_HDR - 6, width - 8, TM_HDR - 6);
+    }
+    /* Leave room for a selectable row on very short screens. */
+    if (tm_rowtop == TM_ROWTOP) {
+        int gx = 12, gy = TM_HDR, gw = width - 24, gh = TM_GRAPH - 12;
         double step = (double)gw / (HIST_MAX - 1);
         XPoint pc[HIST_MAX], pr[HIST_MAX], pd[HIST_MAX], pn[HIST_MAX];
         double dmax = 1048576.0, nmax = 1048576.0;  /* >= 1 MB/s scale */
@@ -2073,14 +2190,14 @@ static void draw_tm(void) {
     }
     if (!n) {
         XSetForeground(dpy, tmgc, 0x8e8e8e);
-        XDrawString(dpy, tmwin, tmgc, 14, TM_ROWTOP + 20,
+        XDrawString(dpy, tmwin, tmgc, 14, tm_rowtop + 20,
                     "(no windows open)", 17);
     }
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < tm_visible; i++) {
         const char *name;
         int len, ty;
-        c = tm_rows[i];
-        y = TM_ROWTOP + i * TM_ROWH;
+        c = tm_rows[tm_first + i];
+        y = tm_rowtop + i * TM_ROWH;
         ty = y + TM_ROWH / 2 + (lfont ? lfont->ascent / 2 : 5) - 2;
         /* icon, or a letter box fallback */
         ensure_icon(c);
@@ -2107,34 +2224,34 @@ static void draw_tm(void) {
         snprintf(buf, sizeof buf, "%s", name);
         len = (int)strlen(buf);
         while (len > 0 && lfont &&
-               XTextWidth(lfont, buf, len) > TM_W - 200 - 44) len--;
+               XTextWidth(lfont, buf, len) > width - (stats ? 244 : 56)) len--;
         XSetForeground(dpy, tmgc, c == focused ? 0xffffff :
                                   c->minimized ? 0x8e8e8e : 0xc8c8c8);
         XDrawString(dpy, tmwin, tmgc, 44, ty, buf, len);
         /* ram + cpu */
         XSetForeground(dpy, tmgc, 0xc8c8c8);
-        if (c->pid > 0) {
+        if (stats && c->pid > 0) {
             if (c->rss_kb >= 1024)
                 snprintf(buf, sizeof buf, "%.1f MB", c->rss_kb / 1024.0);
             else
                 snprintf(buf, sizeof buf, "%ld kB", c->rss_kb);
-            XDrawString(dpy, tmwin, tmgc, TM_W - 170, ty, buf,
+            XDrawString(dpy, tmwin, tmgc, width - 170, ty, buf,
                         (int)strlen(buf));
             snprintf(buf, sizeof buf, "%.1f%%", c->cpu_pct);
-            XDrawString(dpy, tmwin, tmgc, TM_W - 70, ty, buf,
+            XDrawString(dpy, tmwin, tmgc, width - 70, ty, buf,
                         (int)strlen(buf));
-        } else {
-            XDrawString(dpy, tmwin, tmgc, TM_W - 170, ty, "-", 1);
-            XDrawString(dpy, tmwin, tmgc, TM_W - 70, ty, "-", 1);
+        } else if (stats) {
+            XDrawString(dpy, tmwin, tmgc, width - 170, ty, "-", 1);
+            XDrawString(dpy, tmwin, tmgc, width - 70, ty, "-", 1);
         }
         if (i) {
             XSetForeground(dpy, tmgc, 0x1c1c1c);
-            XDrawLine(dpy, tmwin, tmgc, 8, y, TM_W - 8, y);
+            XDrawLine(dpy, tmwin, tmgc, 8, y, width - 8, y);
         }
     }
     /* system tray row */
     XSetForeground(dpy, tmgc, 0x333333);
-    XDrawLine(dpy, tmwin, tmgc, 8, traytop, TM_W - 8, traytop);
+    XDrawLine(dpy, tmwin, tmgc, 8, traytop, width - 8, traytop);
     XSetForeground(dpy, tmgc, 0x8e8e8e);
     XDrawString(dpy, tmwin, tmgc, 14,
                 traytop + TRAY_ROW / 2 + (lfont ? lfont->ascent / 2 : 5) - 2,
@@ -2193,7 +2310,14 @@ static void open_tm(void) {
     if (tmopen) return;
     if (lopen) close_launcher();
     tmopen = 1;
-    tm_click_row = -1;
+    tm_click_win = None;
+    tm_first = 0;
+    {
+        Window r, child;
+        int wx, wy;
+        unsigned mask;
+        XQueryPointer(dpy, root, &r, &child, &tm_mx, &tm_my, &wx, &wy, &mask);
+    }
     bat_sampled = 0;            /* show a fresh battery reading */
     sample_battery();
     tm_sample();
@@ -2230,12 +2354,37 @@ static void ws_place(Client *c) {
         if (shown && !c->fullscreen) {
             XMapWindow(dpy, c->frame);
             restack_frame(c);
-        } else if (!shown) {
+        } else {
             XUnmapWindow(dpy, c->frame);
         }
     }
-    c->lx = -99999;             /* force a real re-position */
     apply_geometry(c);
+}
+
+/* MapNotify can refer to a withdrawn client, including a menu reused by
+ * an application that has moved to a different workspace. */
+static void mapped_client(Client *c, XWindowAttributes *wa) {
+    c->mapped = 1;
+    free_pict(c);
+    if (c->is_or) {
+        Window owner = None;
+        Client *parent = NULL;
+        if (XGetTransientForHint(dpy, c->win, &owner)) parent = find_client(owner);
+        c->ws = parent ? parent->ws : cur_ws;
+        c->x = wa->x - anchor_x() + vx;
+        c->y = wa->y - anchor_y() + vy;
+        c->w = wa->width; c->h = wa->height;
+        c->lx = wa->x; c->ly = wa->y;
+        c->lw = wa->width; c->lh = wa->height;
+        c->move_serial = 0;
+        detach(c);
+        attach_top(c);
+    } else {
+        set_wm_state(c);
+        update_client_list();
+    }
+    ws_place(c);
+    dirty = 1;
 }
 
 /* minimize: hide the window; it stays listed in the task manager
@@ -2243,8 +2392,9 @@ static void ws_place(Client *c) {
 static void minimize_client(Client *c) {
     if (!c || c->is_or || c->screenspace || c->minimized) return;
     c->minimized = 1;
+    set_wm_state(c);
     ws_place(c);
-    if (c == focused) focus_client(next_client(NULL));
+    if (c == focused) focus_top();
     skip_enters();
     dirty = 1;
 }
@@ -2252,33 +2402,55 @@ static void minimize_client(Client *c) {
 static void unminimize_client(Client *c) {
     if (!c || !c->minimized) return;
     c->minimized = 0;
+    set_wm_state(c);
     ws_place(c);
     dirty = 1;
 }
 
 static void switch_ws(int n) {
-    Client *c, *top = NULL;
+    Client *c;
     if (n < 0 || n >= NWS || n == cur_ws) return;
     ws_vx[cur_ws] = tvx; ws_vy[cur_ws] = tvy; ws_zoom[cur_ws] = tzoom;
     cur_ws = n;
     vx = tvx = ws_vx[n]; vy = tvy = ws_vy[n];   /* jump, don't animate */
     zoom = tzoom = ws_zoom[n];
-    for (c = clients; c; c = c->next) {
-        ws_place(c);
-        if (eligible(c)) top = c;
-    }
-    focus_client(top);
+    update_button_grabs();
+    for (c = clients; c; c = c->next) ws_place(c);
+    focus_top();
     skip_enters();
     dirty = 1;
 }
 
+/* Transfer the window center in screen coordinates. Keep a title bar
+ * reachable even when the destination is zoomed in or the source panned
+ * away from the focused window. Also translate saved restore positions. */
+static void transfer_position(double *x, double *y, double w, double h,
+                              View from, View to) {
+    double cx = (*x + w / 2 - from.x) * from.z;
+    double cy = (*y + h / 2 - from.y) * from.z;
+    Mon *m = monitor_at(cx, cy);
+    double left = fmin(m->x + m->w - w * to.z, cx - w * to.z / 2);
+    double top = fmin(m->y + m->h - h * to.z, cy - h * to.z / 2);
+    *x = to.x + fmax(m->x, left) / to.z;
+    *y = to.y + fmax(m->y + TBAR * to.z, top) / to.z;
+}
+
 static void send_to_ws(Client *c, int n) {
-    if (!c || c->is_or || c->screenspace || n < 0 || n >= NWS ||
-        c->ws == n)
-        return;
+    View from, to;
+    Mon *m;
+    if (!c || !eligible(c) || n < 0 || n >= NWS || c->ws == n) return;
+    m = monitor_of(c);
+    from = workspace_view(c->ws);
+    to = workspace_view(n);
+    if (!c->snapped && !c->fullscreen)
+        transfer_position(&c->x, &c->y, c->w, c->h, from, to);
+    if (c->snapped) transfer_position(&c->sx, &c->sy, c->sw, c->sh, from, to);
+    if (c->fullscreen) transfer_position(&c->fsx, &c->fsy, c->fsw, c->fsh, from, to);
     c->ws = n;
+    if (c->snapped || c->fullscreen) fit_monitor(c, m);
     ws_place(c);
-    if (c == focused) focus_client(next_client(NULL));
+    if (c == focused) focus_top();
+    skip_enters();
     dirty = 1;
 }
 
@@ -2326,7 +2498,8 @@ static int mask_shift(unsigned long m) {
     return s;
 }
 
-/* grab the monitor under the pointer and save /tmp/<timestamp>.png */
+/* Grab the monitor under the pointer. Respect a session's temporary
+ * directory and use /tmp when it has no override. */
 static void save_screenshot(void) {
     static const unsigned char sig[8] =
         { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
@@ -2336,7 +2509,10 @@ static void save_screenshot(void) {
     Mon *m;
     XImage *img;
     FILE *f;
-    char fname[128];
+    char stamp[64], fname[4096];
+    const char *dir = getenv("TMPDIR");
+    int fd = -1;
+    unsigned attempt = 0;
     time_t t = time(NULL);
     struct tm *lt = localtime(&t);
     unsigned char hdr[13], *raw, *idat;
@@ -2349,7 +2525,10 @@ static void save_screenshot(void) {
     img = XGetImage(dpy, root, (int)m->x, (int)m->y,
                     (unsigned)m->w, (unsigned)m->h, AllPlanes, ZPixmap);
     if (!img) return;
-    strftime(fname, sizeof fname, "/tmp/%Y-%m-%d_%H%M%S.png", lt);
+    if (!lt || !strftime(stamp, sizeof stamp, "%Y-%m-%d_%H%M%S", lt)) {
+        XDestroyImage(img);
+        return;
+    }
 
     rs = mask_shift(img->red_mask);   rmax = img->red_mask >> rs;
     gs = mask_shift(img->green_mask); gmax = img->green_mask >> gs;
@@ -2362,10 +2541,8 @@ static void save_screenshot(void) {
     rawn = (size_t)m->h * (1 + (size_t)m->w * 3);
     raw = malloc(rawn);
     idat = malloc(2 + rawn + 5 * (rawn / 65535 + 1) + 4);
-    f = fopen(fname, "wb");
-    if (!raw || !idat || !f) {
+    if (!raw || !idat) {
         free(raw); free(idat);
-        if (f) fclose(f);
         XDestroyImage(img);
         return;
     }
@@ -2401,6 +2578,26 @@ static void save_screenshot(void) {
     ip += 4;
     free(raw);
 
+    /* Keep the usual name for the first capture. Never truncate a
+     * previous shot, even with multiple instances in the same second. */
+    if (!dir || !*dir) dir = "/tmp";
+    do {
+        int len = attempt
+            ? snprintf(fname, sizeof fname, "%s/%s-%u.png", dir, stamp, attempt)
+            : snprintf(fname, sizeof fname, "%s/%s.png", dir, stamp);
+        if (len < 0 || (size_t)len >= sizeof fname) {
+            errno = ENAMETOOLONG;
+            break;
+        }
+        fd = open(fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        attempt++;
+    } while (fd < 0 && errno == EEXIST && attempt < 10000);
+    if (fd < 0 || !(f = fdopen(fd, "wb"))) {
+        perror("gwm: creating screenshot");
+        if (fd >= 0) { close(fd); unlink(fname); }
+        free(idat);
+        return;
+    }
     fwrite(sig, 1, 8, f);
     png_be32(hdr, (unsigned long)m->w);
     png_be32(hdr + 4, (unsigned long)m->h);
@@ -2410,7 +2607,13 @@ static void save_screenshot(void) {
     png_chunk(f, "IHDR", hdr, 13);
     png_chunk(f, "IDAT", idat, ip);
     png_chunk(f, "IEND", NULL, 0);
-    fclose(f);
+    {
+        int failed = ferror(f);
+        if (fclose(f) != 0 || failed) {
+            fprintf(stderr, "gwm: failed to write %s\n", fname);
+            unlink(fname);
+        }
+    }
     free(idat);
 }
 
@@ -2432,6 +2635,28 @@ static void grab_button(unsigned btn, unsigned mods) {
                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
                     GrabModeAsync, GrabModeAsync, None, None);
 }
+/* At non-unit zoom the last pointer sample can belong to a different
+ * window. Freeze the press at the root until it can be replayed against
+ * the geometry at that exact pixel, even when it started over empty space. */
+static void update_button_grabs(void) {
+    static int was_zoomed = -1;
+    int zoomed = zoom != 1.0;
+    unsigned b;
+    if (zoomed == was_zoomed) return;
+    was_zoomed = zoomed;
+    for (b = Button1; b <= Button5; b++) {
+        XUngrabButton(dpy, b, AnyModifier, root);
+        if (zoomed) {
+            XGrabButton(dpy, b, AnyModifier, root, False,
+                        ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                        GrabModeSync, GrabModeAsync, None, None);
+        }
+        /* Retain shortcuts even if a conflicting global binding prevented
+         * the broader grab from succeeding. */
+        if (b != Button2) grab_button(b, MOD);
+    }
+}
+
 static void setup_grabs(void) {
     KeySym keys[] = { XK_Left, XK_Right, XK_Up, XK_Down, XK_equal, XK_plus,
                       XK_minus, XK_0, XK_r, XK_q, XK_m, XK_l, XK_f, XK_Return,
@@ -2443,10 +2668,7 @@ static void setup_grabs(void) {
         grab_key(keys[i], MOD | ShiftMask);
     }
     grab_key(XK_Print, 0);          /* PrintScreen, no modifier */
-    grab_button(Button1, MOD);
-    grab_button(Button3, MOD);
-    grab_button(Button4, MOD);
-    grab_button(Button5, MOD);
+    update_button_grabs();
 }
 
 /* ---- input handling -------------------------------------------------- */
@@ -2501,6 +2723,8 @@ static void key_normal(KeySym ks, unsigned state) {
 static void start_drag(Client *c, XButtonEvent *ev, int mode, int edges) {
     drag_c = c;
     drag_mode = mode;
+    drag_button = ev->button;
+    drag_moved = 0;
     drag_edges = edges;
     drag_sx = ev->x_root; drag_sy = ev->y_root;
     if (c) {
@@ -2510,19 +2734,35 @@ static void start_drag(Client *c, XButtonEvent *ev, int mode, int edges) {
     }
 }
 
-static void unsnap_under_cursor(Client *c, XButtonEvent *ev) {
-    if (!c->snapped) return;
-    /* dragging a snapped window releases it at the cursor */
-    double fx = (ev->x_root - w2sx(c->x)) / (c->w * zoom);
-    c->w = c->sw; c->h = c->sh;
-    c->x = s2wx(ev->x_root) - fx * c->w;
-    c->snapped = SNAP_NONE;
-    drag_wx = c->x; drag_wy = c->y; drag_ww = c->w; drag_wh = c->h;
-    apply_geometry(c);
-}
-
 static void button_press(XButtonEvent *ev) {
     Client *c;
+    int shortcut = ev->window == root &&
+        (ev->state & ~(LockMask | Mod2Mask)) == MOD && ev->button != Button2;
+    if (zoom != 1.0 && (pcx != ev->x_root || pcy != ev->y_root)) {
+        pcx = ev->x_root; pcy = ev->y_root;
+        apply_all_geometry();
+    }
+    if (ev->window == root) {
+        /* A pointer poll may already have moved the windows while this
+         * press was queued. Its original subwindow can still be stale. */
+        if (zoom != 1.0 && !shortcut) {
+            Window r;
+            int x, y, wx, wy;
+            unsigned mask;
+            XQueryPointer(dpy, root, &r, &ev->subwindow, &x, &y, &wx, &wy, &mask);
+        }
+        if (!shortcut && ev->subwindow != None) {
+            XAllowEvents(dpy, ReplayPointer, ev->time);
+            return;
+        }
+        /* A shortcut or canvas press is handled by us. Thaw before any
+         * early return, including a modifier-click on empty canvas. */
+        XAllowEvents(dpy, AsyncPointer, ev->time);
+    }
+    if (drag_mode) {
+        XAllowEvents(dpy, AsyncPointer, ev->time);
+        return;
+    }
     if (ev->window == lwin) {
         /* clicking a history row re-runs it; clicking elsewhere in the
          * launcher (the input row) does nothing special */
@@ -2532,43 +2772,42 @@ static void button_press(XButtonEvent *ev) {
     if (lopen) close_launcher();   /* clicking away dismisses the launcher */
     if (notclose_at) close_notif();     /* any click dismisses the notif  */
     if (ev->window == tmwin) {
-        /* task manager: double-click a row to jump to that window */
-        int row = (ev->y - TM_ROWTOP) / TM_ROWH;
-        if (ev->button == Button1 && ev->y >= TM_ROWTOP &&
-            row >= 0 && row < tm_nrows) {
-            if (row == tm_click_row &&
-                ev->time - tm_click_time < 450) {
-                Client *t = tm_rows[row], *v;
-                for (v = clients; v; v = v->next) if (v == t) break;
-                if (v && tm_is_listed(v)) {
-                    close_tm();
-                    if (v->ws != cur_ws) switch_ws(v->ws);
-                    unminimize_client(v);
-                    fly_to(v);
-                    skip_enters();
-                    return;
-                }
+        int row = (ev->y - tm_rowtop) / TM_ROWH;
+        if (ev->button == Button4 || ev->button == Button5) {
+            tm_first += ev->button == Button4 ? -3 : 3;
+            tm_click_win = None;
+            draw_tm();
+        } else if (ev->button == Button1 && ev->y >= tm_rowtop &&
+                   row < tm_visible && tm_first + row < tm_nrows) {
+            Client *v = tm_rows[tm_first + row];
+            /* A redraw can reorder rows between two clicks. */
+            if (v->win == tm_click_win && ev->time - tm_click_time < 450) {
+                close_tm();
+                if (v->ws != cur_ws) switch_ws(v->ws);
+                unminimize_client(v);
+                fly_to(v);
+                skip_enters();
+                return;
             }
-            tm_click_row = row;
+            tm_click_win = v->win;
             tm_click_time = ev->time;
         }
         return;
     }
     if (tmopen) close_tm();        /* clicking away dismisses it */
-    if (ev->state & MOD) {
+    if (shortcut) {
         if (ev->button == Button4) { set_zoom_at(tzoom * 1.15, ev->x_root, ev->y_root); return; }
         if (ev->button == Button5) { set_zoom_at(tzoom / 1.15, ev->x_root, ev->y_root); return; }
         c = client_at(ev->x_root, ev->y_root);
-        if (!c) return;
+        if (!c || c->fullscreen) return;
         focus_client(c);
         raise_client(c);
         start_drag(c, ev, ev->button == Button3 ? 2 : 1,
                    ev->button == Button3 ? (EDGE_E | EDGE_S) : 0);
-        if (drag_mode == 1) unsnap_under_cursor(c, ev);
         return;
     }
     c = find_by_frame(ev->window);
-    if (c) {
+    if (c && eligible(c) && !c->fullscreen) {
         /* click on decorations (title bar / resize bands) */
         Hit zone; int edges;
         if (ev->button != Button1) return;
@@ -2581,7 +2820,6 @@ static void button_press(XButtonEvent *ev) {
         case HIT_MAX:   snap_client(c, SNAP_FULL); return;
         case HIT_TITLE:
             start_drag(c, ev, 1, 0);
-            unsnap_under_cursor(c, ev);
             XGrabPointer(dpy, root, False,
                          ButtonReleaseMask | PointerMotionMask,
                          GrabModeAsync, GrabModeAsync, None,
@@ -2590,7 +2828,6 @@ static void button_press(XButtonEvent *ev) {
             return;
         case HIT_RESIZE:
             start_drag(c, ev, 2, edges);
-            c->snapped = SNAP_NONE;
             XGrabPointer(dpy, root, False,
                          ButtonReleaseMask | PointerMotionMask,
                          GrabModeAsync, GrabModeAsync, None,
@@ -2611,7 +2848,7 @@ static void button_press(XButtonEvent *ev) {
     }
     /* sync click-to-focus grab on a client window */
     c = find_client(ev->window);
-    if (c) { focus_client(c); raise_client(c); }
+    if (c && eligible(c)) { focus_client(c); raise_client(c); }
     XAllowEvents(dpy, ReplayPointer, ev->time);
 }
 
@@ -2621,8 +2858,19 @@ static void set_cursor(Cursor cur) {
     XDefineCursor(dpy, root, cur);
 }
 
-static void motion(XMotionEvent *ev) {
-    double dx = ev->x_root - drag_sx, dy = ev->y_root - drag_sy;
+static void drag_to(int x, int y) {
+    double dx = x - drag_sx, dy = y - drag_sy;
+    if (!drag_moved) {
+        if (dx == 0 && dy == 0) return;
+        if (drag_mode == 1 && drag_c && drag_c->snapped) {
+            if (fabs(dx) < 4 && fabs(dy) < 4) return;
+            double fx = (drag_sx - w2sx(drag_c->x)) / (drag_c->w * zoom);
+            drag_c->w = drag_c->sw; drag_c->h = drag_c->sh;
+            drag_wx = s2wx(drag_sx) - fx * drag_c->w;
+            drag_c->snapped = SNAP_NONE;
+        }
+        drag_moved = 1;
+    }
     if (drag_mode == 1 && drag_c) {
         drag_c->x = drag_wx + dx / zoom;
         drag_c->y = drag_wy + dy / zoom;
@@ -2648,6 +2896,12 @@ static void motion(XMotionEvent *ev) {
         tvx = drag_vx - dx / zoom;
         tvy = drag_vy - dy / zoom;
         dirty = 1;
+    }
+}
+
+static void motion(XMotionEvent *ev) {
+    if (drag_mode) {
+        drag_to(ev->x_root, ev->y_root);
     } else {
         /* idle motion: cursor feedback + button hover state */
         Client *c = find_by_frame(ev->window);
@@ -2670,11 +2924,13 @@ static void motion(XMotionEvent *ev) {
 }
 
 static void button_release(XButtonEvent *ev) {
+    if (!drag_mode || ev->button != drag_button) return;
+    drag_to(ev->x_root, ev->y_root);
     if (ptr_grabbed) {
         XUngrabPointer(dpy, ev->time);
         ptr_grabbed = 0;
     }
-    if (drag_mode == 1 && drag_c) {
+    if (drag_mode == 1 && drag_c && drag_moved) {
         /* corners snap to quarters (generous zones), edges to halves/full */
         int cz = 48;
         int L = ev->x_root <= cz,      R = ev->x_root >= SW - cz - 1;
@@ -2698,50 +2954,41 @@ static void handle_event(XEvent *ev) {
         XWindowAttributes wa;
         if (!XGetWindowAttributes(dpy, ev->xmaprequest.window, &wa)) break;
         if (wa.override_redirect) break;
-        manage(ev->xmaprequest.window, &wa);
+        if (wa.class != InputOnly) manage(ev->xmaprequest.window, &wa);
         XMapWindow(dpy, ev->xmaprequest.window);
         break; }
     case MapNotify: {
         Client *c = find_client(ev->xmap.window);
-        if (!c && ev->xmap.window != backpm) {
-            XWindowAttributes wa;
-            if (XGetWindowAttributes(dpy, ev->xmap.window, &wa) &&
-                wa.override_redirect && wa.class != InputOnly)
+        XWindowAttributes wa;
+        /* One notification on the root is enough. Tray children and
+         * our own input-only frames are never top-level clients. */
+        if (ev->xmap.event != root || (c && (c->mapped || c->screenspace))) break;
+        if (!c || c->is_or) {
+            if (!XGetWindowAttributes(dpy, ev->xmap.window, &wa) ||
+                wa.class == InputOnly || wa.map_state != IsViewable) break;
+            if (!c) {
                 manage(ev->xmap.window, &wa);
-            c = find_client(ev->xmap.window);
+                c = find_client(ev->xmap.window);
+            }
         }
         if (c) {
-            c->mapped = 1;
-            free_pict(c);
-            if (c->is_or) {
-                /* apps reuse menu/tooltip windows: on re-map, put the
-                 * client back on top of the PAINT order too, or the menu
-                 * renders behind windows raised since its first map */
-                detach(c);
-                attach_top(c);
-            }
-            if (c->frame && !c->fullscreen) {
-                XMapWindow(dpy, c->frame);
-                restack_frame(c);
-            }
-            if (!c->is_or && !c->screenspace) { focus_client(c); raise_client(c); }
-            if (tmopen && c != tmclient) draw_tm();
-            dirty = 1;
+            mapped_client(c, &wa);
+            if (eligible(c)) { focus_client(c); raise_client(c); }
+            if (tmopen && !c->is_or) draw_tm();
         }
         break; }
     case UnmapNotify: {
         Client *c = find_client(ev->xunmap.window);
-        if (c) {
+        if (c && c->mapped && !c->screenspace) {
             c->mapped = 0;
             free_pict(c);
             if (c->frame) XUnmapWindow(dpy, c->frame);
-            if (focused == c) {
-                Client *i, *t = NULL;
-                focused = NULL;
-                for (i = clients; i; i = i->next) if (eligible(i)) t = i;
-                if (t) focus_client(t);
+            if (focused == c) focus_top();
+            if (!c->is_or) {
+                XDeleteProperty(dpy, c->win, A_WM_STATE);
+                update_client_list();
+                if (tmopen) draw_tm();
             }
-            if (tmopen && c != tmclient) draw_tm();
             dirty = 1;
         }
         break; }
@@ -2753,18 +3000,29 @@ static void handle_event(XEvent *ev) {
     case ConfigureRequest: {
         XConfigureRequestEvent *cr = &ev->xconfigurerequest;
         Client *c = find_client(cr->window);
-        if (c && !c->is_or) {
-            /* app pixels == world units; positions honored once mapped
-             * (apps placing dialogs), initial placement stays ours */
-            if (c->mapped && (cr->value_mask & CWX))
-                c->x = cr->x - anchor_x() + tvx;
-            if (c->mapped && (cr->value_mask & CWY))
-                c->y = cr->y - anchor_y() + tvy;
-            if (cr->value_mask & CWWidth)  c->w = cr->width;
-            if (cr->value_mask & CWHeight) c->h = cr->height;
-            if (c->snapped) c->snapped = SNAP_NONE;
-            c->lx = -99999; /* force reapply */
-            apply_geometry(c);
+        if (c && !c->is_or && !c->screenspace) {
+            /* Stacking requests and no-op resizes must not discard a
+             * snap. A fullscreen client receives its actual geometry. */
+            if (!c->fullscreen) {
+                int changed = 0;
+                if (eligible(c) && (cr->value_mask & CWX) && cr->x != c->lx) {
+                    c->x = cr->x - anchor_x() + vx;
+                    changed = 1;
+                }
+                if (eligible(c) && (cr->value_mask & CWY) && cr->y != c->ly) {
+                    c->y = cr->y - anchor_y() + vy;
+                    changed = 1;
+                }
+                if ((cr->value_mask & CWWidth) && cr->width != c->lw) {
+                    c->w = cr->width; changed = 1;
+                }
+                if ((cr->value_mask & CWHeight) && cr->height != c->lh) {
+                    c->h = cr->height; changed = 1;
+                }
+                if (changed) { c->snapped = SNAP_NONE; apply_geometry(c); }
+            }
+            if ((cr->value_mask & CWStackMode) && cr->detail == Above &&
+                !(cr->value_mask & CWSibling) && eligible(c)) raise_client(c);
             send_configure(c);
             dirty = 1;
         } else {
@@ -2783,19 +3041,23 @@ static void handle_event(XEvent *ev) {
             update_monitors();
             make_backbuffer();
             load_wallpaper();   /* re-scale to the new resolution */
+            for (Client *i = clients; i; i = i->next) {
+                if (i->fullscreen || i->snapped) refit_client(i);
+                apply_geometry(i);
+            }
+            if (tmopen) draw_tm();
+            if (lopen) draw_launcher();
             dirty = 1;
             break;
         }
         Client *c = find_client(ce->window);
         if (c && c->is_or) {
-            if (c->pending_cfg > 0) {
-                c->pending_cfg--;        /* our own move: already tracked */
-                break;
-            }
-            /* menus reposition themselves (flip to fit the screen,
-             * submenus); track their real moves into world coords */
-            c->x = ce->x - anchor_x() + tvx;
-            c->y = ce->y - anchor_y() + tvy;
+            if (!c->mapped || ce->serial < c->move_serial ||
+                (ce->x == c->lx && ce->y == c->ly &&
+                 ce->width == c->lw && ce->height == c->lh)) break;
+            /* The app repositioned a live menu or submenu. */
+            c->x = ce->x - anchor_x() + vx;
+            c->y = ce->y - anchor_y() + vy;
             c->lx = ce->x; c->ly = ce->y;
             if (ce->width != c->lw || ce->height != c->lh) {
                 c->w = ce->width; c->h = ce->height;
@@ -2827,7 +3089,14 @@ static void handle_event(XEvent *ev) {
     case ButtonPress:   button_press(&ev->xbutton); break;
     case ButtonRelease: button_release(&ev->xbutton); break;
     case MotionNotify:
-        while (XCheckTypedEvent(dpy, MotionNotify, ev)) ;
+        /* Do not pull a later motion across a button release. */
+        while (XEventsQueued(dpy, QueuedAlready)) {
+            XEvent next;
+            XPeekEvent(dpy, &next);
+            if (next.type != MotionNotify || next.xmotion.window != ev->xmotion.window ||
+                next.xmotion.state != ev->xmotion.state) break;
+            XNextEvent(dpy, ev);
+        }
         motion(&ev->xmotion);
         break;
     case EnterNotify: {
@@ -2841,7 +3110,7 @@ static void handle_event(XEvent *ev) {
         lex = ev->xcrossing.x_root; ley = ev->xcrossing.y_root;
         c = find_client(ev->xcrossing.window);
         if (!c) c = find_by_frame(ev->xcrossing.window);
-        if (c && !c->is_or && !c->screenspace && c->mapped) focus_client(c);
+        if (c && eligible(c)) focus_client(c);
         break; }
     case LeaveNotify: {
         Client *c = find_by_frame(ev->xcrossing.window);
@@ -2877,13 +3146,16 @@ static void handle_event(XEvent *ev) {
                 set_fullscreen(c, on);
             }
         } else if (cm->message_type == A_NET_ACTIVE) {
+            if (!listed(c)) break;
+            if (c->ws != cur_ws) switch_ws(c->ws);
+            unminimize_client(c);
             if (eligible(c)) {
                 double rx = w2sx(c->x), ry = w2sy(c->y);
                 double rw = c->w * zoom, rh = c->h * zoom;
                 focus_client(c);
                 raise_client(c);
                 /* only travel the canvas when it's actually offscreen */
-                if (rx + rw < 0 || ry + rh < 0 || rx > SW || ry > SH)
+                if (rx + rw <= 0 || ry + rh <= 0 || rx >= SW || ry >= SH)
                     fly_to(c);
             }
         }
@@ -2901,8 +3173,9 @@ static void handle_event(XEvent *ev) {
         if (ev->type == damage_ev + XDamageNotify) {
             XDamageNotifyEvent *de = (XDamageNotifyEvent *)ev;
             Client *dc = find_client(de->drawable);
-            XDamageSubtract(dpy, de->damage, None, None);
-            if (dc && dc->mapped) {
+            if (!dc || dc->damage != de->damage) break;
+            dc->damage_pending = 1;
+            if (dc->mapped && !dc->minimized && dc->ws == cur_ws) {
                 /* damaged box in screen px (window px == world units) */
                 int x1, y1, x2, y2;
                 if (dc->screenspace) {
@@ -2926,8 +3199,7 @@ static void handle_event(XEvent *ev) {
                     if (x2 > dmgx2) dmgx2 = x2;
                     if (y2 > dmgy2) dmgy2 = y2;
                 }
-            } else
-                dirty = 1;
+            }
         }
 #endif
         break;
@@ -2976,8 +3248,7 @@ int main(void) {
     XCompositeQueryVersion(dpy, &maj, &min);
 #if HAVE_DAMAGE
     {
-        int derr;
-        if (!XDamageQueryExtension(dpy, &damage_ev, &derr)) {
+        if (!XDamageQueryExtension(dpy, &damage_ev, &damage_error)) {
             fprintf(stderr, "gwm: Damage extension missing\n");
             return 1;
         }
@@ -3143,19 +3414,15 @@ int main(void) {
                 if (wa.map_state == IsViewable) {
                     manage(wins[i], &wa);
                     Client *c = find_client(wins[i]);
-                    if (c) {
-                        c->mapped = 1;
-                        if (c->frame) {
-                            XMapWindow(dpy, c->frame);
-                            restack_frame(c);
-                        }
-                    }
+                    if (c && !c->screenspace) mapped_client(c, &wa);
                 }
             }
             if (wins) XFree(wins);
         }
     }
 
+    update_client_list();
+    focus_top();
     XSync(dpy, False);
     xfd = ConnectionNumber(dpy);
 
@@ -3185,6 +3452,16 @@ int main(void) {
             XNextEvent(dpy, &ev);
             handle_event(&ev);
         }
+#if HAVE_DAMAGE
+        /* A final DamageNotify can precede DestroyNotify in the same
+         * batch. Acknowledge only objects whose windows survived. */
+        for (Client *c = clients; c; c = c->next) {
+            if (c->damage_pending && c->mapped) {
+                XDamageSubtract(dpy, c->damage, None, None);
+                c->damage_pending = 0;
+            }
+        }
+#endif
         /* keep the real layout anchored at the pointer while zoomed.
          * At 100% the anchor is identity — skip the synchronous
          * round-trip entirely (it costs latency on every wakeup). */
@@ -3193,7 +3470,7 @@ int main(void) {
             if (XQueryPointer(dpy, root, &r_, &w_, &rx_, &ry_, &wx_, &wy_, &m_)
                 && ((int)pcx != rx_ || (int)pcy != ry_)) {
                 pcx = rx_; pcy = ry_;
-                if (tzoom != 1.0) apply_all_geometry();
+                if (zoom != 1.0) apply_all_geometry();
             }
         }
         if (now_s() - sys_sampled > 1.0) {
@@ -3207,19 +3484,25 @@ int main(void) {
             close_notif();
         animating = step_animation();
 #if HAVE_DAMAGE
-        if (dirty || pdirty || animating) paint();
-        tv.tv_sec = 0;
-        tv.tv_usec = animating ? 16000
-                     : ((tzoom != 1.0 || tmopen) ? 16000 : 250000);
+        if (dirty || pdirty) paint();
+        tv.tv_usec = (zoom != 1.0 || tmopen) ? 16000 : 250000;
 #else
         paint();                       /* poll mode: repaint every tick */
-        tv.tv_sec = 0; tv.tv_usec = animating ? 16000 : 33000;
+        tv.tv_usec = 33000;
 #endif
+        tv.tv_sec = 0;
+        if (animating)
+            tv.tv_usec = (long)fmax(0, (next_frame - now_s()) * 1e6);
         XFlush(dpy);
+        /* Synchronous Xlib calls above can read a button press into
+         * Xlib's queue. The socket may now be empty even though the
+         * pointer is frozen waiting for us to handle that event. */
+        if (XEventsQueued(dpy, QueuedAlready)) continue;
         FD_ZERO(&fds);
         FD_SET(xfd, &fds);
         select(xfd + 1, &fds, NULL, NULL, &tv);
     }
+    free(tm_rows);
     XCloseDisplay(dpy);
     return 0;
 }

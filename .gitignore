@@ -9,7 +9,6 @@ demoapp
 *.zip
 vm/
 test/
-tools/
 install.txt
 infinawm.desktop
 make-zip.sh
